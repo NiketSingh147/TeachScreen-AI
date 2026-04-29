@@ -30,6 +30,7 @@ type QuestionEvaluation = {
   answer: string;
   score: number;
   feedback: string;
+  strengthSignals: string[];
   detectedKeywords: string[];
   relevantKeywords: string[];
   supportingKeywords: string[];
@@ -44,10 +45,6 @@ type QuestionEvaluation = {
   deliveryMetrics?: {
     confidence: "low" | "medium" | "high" | "none";
     speechSeconds: number;
-    pauseCount: number;
-    longPauseCount: number;
-    avgVolume: number;
-    pitchVariance?: number;
   };
   strictEvaluation?: StrictQuestionEvaluation;
 };
@@ -59,9 +56,17 @@ type EnhancedAssessment = {
   strengths: string[];
   improvements: string[];
   explanation: string;
+  summary_explanation: string;
   questions: QuestionEvaluation[];
   redFlags?: string[];
   consistencyScore?: number;
+  delivery_insights?: {
+    avg_words: number;
+    avg_response_time: number;
+    total_speech_duration: number;
+    confidence_score: number;
+    confidence: "High" | "Medium" | "Low";
+  };
 };
 
 type StrictDimensions = {
@@ -94,10 +99,6 @@ type StrictQuestionEvaluation = {
   audio_delivery_summary?: {
     confidence: "low" | "medium" | "high" | "none";
     speech_seconds: number;
-    pause_count: number;
-    long_pause_count: number;
-    avg_volume_rms: number;
-    pitch_variance?: number;
   };
   stance_profile?: StanceProfile;
 };
@@ -129,24 +130,169 @@ type LlmQuestionRow = {
 
 const safeParse = (content: string): Record<string, unknown> | null => {
   try {
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
-    return JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+    return JSON.parse(content) as Record<string, unknown>;
   } catch (e) {
     console.error("Parse failed:", content);
     return null;
   }
 };
 
+const buildPerQuestionPrompt = (question: string, answer: string) => `You are an expert tutor evaluator.
+
+You MUST return ONLY valid JSON.
+Do NOT include any explanation.
+Do NOT include text before or after JSON.
+
+Step 1: Generate an ideal high-quality answer for this question.
+Step 2: Compare candidate answer to ideal.
+Step 3: Score based on gap.
+
+Question:
+${question}
+
+Answer:
+${answer}
+
+Return STRICT JSON:
+{
+  "score": number,
+  "feedback": "specific reasoning referencing answer",
+  "relevant_keywords": ["meaningful concepts"],
+  "irrelevant_keywords": ["only if misleading"],
+  "missing_concepts": ["important missing ideas"],
+  "negative_signals": ["harmful teaching behavior"],
+  "strength_signals": ["clear positive teaching signals"]
+}
+
+Rules:
+- Score must be between 0-10
+- If the answer includes harmful teaching practices (for example: ignoring student confusion, forcing silence without teaching, refusing to adapt teaching), score MUST be between 0-3.
+- Do NOT return empty JSON
+- Do NOT include extra text
+- Ensure valid JSON
+
+STRICT RUBRIC:
+8-10 -> exceptional teaching (clear pedagogy + examples + adaptation)
+6-7 -> good answer (clear + correct + some pedagogy)
+4-5 -> basic answer (correct but shallow OR missing depth)
+2-3 -> weak answer (confused OR poor structure)
+0-1 -> harmful/inappropriate/wrong teaching
+Do NOT be overly strict. A clear, correct, structured answer with a good example should score between 6-7.
+If an answer is correct but slightly lacking depth, prefer scoring in 6-7 range instead of 5-6.
+Do NOT penalize heavily for minor speech fillers unless meaning is affected.
+
+Keyword quality rules:
+- Extract ONLY phrases that are explicitly present in the candidate's answer.
+- Do NOT infer or introduce pedagogical terminology.
+- Keep relevant_keywords to 2-4 phrases max.
+- Keywords must be exact or near-exact phrases from the answer and reflect observable behavior.
+- BAD examples: scaffolding, conceptual clarity, formative assessment.
+- irrelevant_keywords should be [] unless the answer clearly includes off-topic content.
+
+Strength signal rules:
+- Strength signals must describe observable behaviors, not abstract qualities.
+- GOOD: used real-world example; broke problem into smaller steps; encouraged student to explain reasoning; provided structured plan.
+- BAD: good teaching; clear explanation; positive signals.
+- Return at most 3 strength_signals.
+
+Missing concept rules:
+- Missing concepts must be specific and tied to concrete gaps in this answer.
+- GOOD: did not provide second example; no check for student understanding; no interactive follow-up question.
+- BAD: guided practice; formative assessment.
+- Return at most 3 missing_concepts.`;
+
+const GENERIC_KEYWORDS = new Set(["student", "students", "child", "children", "math", "problem", "question", "answer"]);
+const PEDAGOGY_SINGLE_WORD_ALLOWLIST = new Set([
+  "scaffolding",
+  "modelling",
+  "modeling",
+  "metacognition",
+  "differentiation",
+  "assessment",
+  "feedback",
+]);
+const GENERIC_SIGNAL_TERMS = new Set([
+  "good teaching",
+  "clear explanation",
+  "positive signals",
+  "strong response",
+  "effective teaching",
+  "pedagogical clarity",
+  "guided practice",
+  "formative assessment",
+  "conceptual clarity",
+]);
+
+const normalizeSpace = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
+
+const isPhraseInAnswer = (phrase: string, answer: string) => {
+  const p = normalizeSpace(phrase);
+  const a = normalizeSpace(answer);
+  return p.length > 0 && a.includes(p);
+};
+
+const filterKeywordsFromAnswer = (answer: string, values: string[], max = 4): string[] => {
+  return uniqueStrings(values)
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 4)
+    .filter((v) => !GENERIC_KEYWORDS.has(v.toLowerCase()))
+    .filter((v) => {
+      const normalized = v.toLowerCase();
+      const words = normalized.split(/\s+/).filter(Boolean);
+      if (words.length < 2 && !PEDAGOGY_SINGLE_WORD_ALLOWLIST.has(normalized)) return false;
+      return isPhraseInAnswer(v, answer);
+    })
+    .slice(0, max);
+};
+
+const filterObservableSignals = (answer: string, values: string[], max = 3): string[] => {
+  return uniqueStrings(values)
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 6)
+    .filter((v) => !GENERIC_SIGNAL_TERMS.has(v.toLowerCase()))
+    .filter((v) => isPhraseInAnswer(v, answer) || /\b(used|broke|asked|encouraged|provided|explained|checked|invited)\b/i.test(v))
+    .slice(0, max);
+};
+
+const filterMissingConceptsQuality = (values: string[], max = 3): string[] => {
+  return uniqueStrings(values)
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 8)
+    .filter((v) => !GENERIC_SIGNAL_TERMS.has(v.toLowerCase()))
+    .slice(0, max);
+};
+
+const filterMeaningfulKeywords = (values: string[]) =>
+  uniqueStrings(values)
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 4)
+    .filter((v) => !GENERIC_KEYWORDS.has(v.toLowerCase()))
+    .filter((v) => {
+      const normalized = v.toLowerCase();
+      const words = normalized.split(/\s+/).filter(Boolean);
+      if (words.length >= 2) return true;
+      return PEDAGOGY_SINGLE_WORD_ALLOWLIST.has(normalized);
+    });
+
+const normalizeSignal = (value: string) => value.toLowerCase().trim();
+const NEGATION_PREFIXES = ["lack of ", "no ", "not ", "without "];
+const contradictionRoot = (value: string): string => {
+  const n = normalizeSignal(value);
+  for (const prefix of NEGATION_PREFIXES) {
+    if (n.startsWith(prefix)) return n.slice(prefix.length).trim();
+  }
+  return n;
+};
+
 const ASSESSMENT_PROMPT = `You are a strict interviewer evaluating a tutor candidate.
 You MUST score realistically, behavior-aware, and with clear penalties.
 
 Hard rubric (mandatory):
-- Completely wrong or harmful answer: 0-3
-- Weak/incomplete answer: 4-5
-- Average answer: 6
-- Good answer: 7-8
-- Excellent answer: 9-10
+- 8-10: exceptional teaching (clear pedagogy + examples + adaptation)
+- 6-7: good answer (clear + correct + some pedagogy)
+- 4-5: basic answer (correct but shallow OR missing depth)
+- 2-3: weak answer (confused OR poor structure)
+- 0-1: harmful/inappropriate/wrong teaching
 
 Hard caps (mandatory):
 - Lack of empathy -> max score 4
@@ -182,6 +328,7 @@ Rules:
 - Use transcript meaning as primary evidence.
 - Use provided audio features only as delivery-support evidence (fluency/confidence/engagement), not as sole proof of intent/empathy.
 - If audio confidence is low/unavailable, avoid strong delivery penalties.
+- Do NOT penalize heavily for minor speech fillers unless meaning is affected.
 - Never include irrelevant words in relevant_keywords.
 - If answer is off-topic, relevant_keywords MUST be [].
 - Words like "quiet", "questions", "struggling" are NOT irrelevant if contextually valid.
@@ -190,9 +337,12 @@ Rules:
 - missing_concepts must be meaningful and tied to semantic gaps in this specific answer.
 - Avoid repeating the same generic missing concepts across all answers.
 - expected_keywords must be context-specific to the question (for example, "checking reasoning", "diagnostic probing"), not generic repeated labels.
+- relevant_keywords and supporting_keywords must prioritize pedagogy terminology and teaching-method concepts.
 - Add concept_quality_flags for teaching-quality concerns (example: "rote memorization approach", "ignores student understanding", "misleading parent communication", "lack of accountability").
 - Add negative_signals when harmful ideas appear (example: "blames student", "ignores confusion", "focuses only on final answer").
 - If the answer is weak, include at least 2 missing_concepts.
+- Extract keywords only if they are explicitly present in the candidate answer. Do not infer terminology.
+- If answer is correct but slightly lacking depth, prefer 6-7 over 5-6.
 Never default to average scoring.
 
 Return strict JSON ONLY in this exact structure:
@@ -254,6 +404,17 @@ const toStringArray = (value: unknown): string[] => {
 
 const uniqueStrings = (values: string[]): string[] =>
   Array.from(new Set(values.map((v) => v.trim()).filter(Boolean)));
+
+const TRANSCRIPT_NOISE_PHRASES = ["oh my god", "come on", "bro", "please be quiet"];
+
+const cleanTranscriptContent = (value: string): string => {
+  let cleaned = value;
+  for (const phrase of TRANSCRIPT_NOISE_PHRASES) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`\\b${escaped}\\b`, "gi"), " ");
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
+};
 
 const normalizeQuestionForMatch = (text: string): string =>
   text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
@@ -434,9 +595,9 @@ const analyzeKeywordConcepts = (
     "A strong tutor answer should diagnose learning needs, show empathy, and provide actionable teaching next steps."
   );
 
-  const llmRelevant = uniqueStrings(toStringArray(llmEval?.relevant_keywords).filter(isMeaningfulConcept)).slice(0, 8);
-  const llmSupporting = uniqueStrings(toStringArray(llmEval?.supporting_keywords).filter(isMeaningfulConcept)).slice(0, 8);
-  const llmIrrelevant = uniqueStrings(toStringArray(llmEval?.irrelevant_keywords).filter(isMeaningfulConcept)).slice(0, 8);
+  const llmRelevant = filterKeywordsFromAnswer(answer, toStringArray(llmEval?.relevant_keywords), 4);
+  const llmSupporting = filterKeywordsFromAnswer(answer, toStringArray(llmEval?.supporting_keywords), 4);
+  const llmIrrelevant = filterKeywordsFromAnswer(answer, toStringArray(llmEval?.irrelevant_keywords), 2);
   const llmHarmful = toStringArray(llmEval?.harmful_signals);
   const llmFeedback = sanitizeText(llmEval?.feedback);
   const llmQualityFlags = toStringArray(llmEval?.concept_quality_flags);
@@ -454,13 +615,16 @@ const analyzeKeywordConcepts = (
 
   const relevantKeywords = isOffTopic ? [] : llmRelevant;
   const supportingKeywords = llmSupporting;
-  const irrelevantKeywords = llmIrrelevant
+  const irrelevantKeywords = (isOffTopic ? llmIrrelevant : [])
     .filter((token) => !relevantKeywords.some((k) => k.toLowerCase() === token.toLowerCase()))
     .filter((token) => !supportingKeywords.some((k) => k.toLowerCase() === token.toLowerCase()));
 
   const llmMissing = uniqueStrings(toStringArray(llmEval?.missing_concepts).filter(isMeaningfulConcept));
   const negativeSignals = uniqueStrings([...llmNegativeSignals, ...harmfulSignals]);
-  const missingConcepts = uniqueStrings([...llmMissing, ...(isOffTopic ? ["response did not align with question intent"] : [])]).slice(0, 10);
+  const missingConcepts = filterMissingConceptsQuality(
+    uniqueStrings([...llmMissing, ...(isOffTopic ? ["response did not align with question intent"] : [])]),
+    3
+  );
 
   const conceptQualityFlags = uniqueStrings([
     ...llmQualityFlags,
@@ -572,11 +736,7 @@ const normalizeStrictDimensions = (dims: unknown): StrictDimensions => {
 
 type AudioQuestionSummary = {
   confidence: "low" | "medium" | "high" | "none";
-  avgVolume: number;
-  pauseCount: number;
-  longPauseCount: number;
   speechSeconds: number;
-  pitchVariance?: number;
 };
 
 const summarizeAudioFeaturesForQuestion = (entries: TranscriptEntry[]): AudioQuestionSummary => {
@@ -587,21 +747,11 @@ const summarizeAudioFeaturesForQuestion = (entries: TranscriptEntry[]): AudioQue
   if (features.length === 0) {
     return {
       confidence: "none",
-      avgVolume: 0,
-      pauseCount: 0,
-      longPauseCount: 0,
       speechSeconds: 0,
     };
   }
 
-  const avgVolume = features.reduce((sum, feature) => sum + feature.avg_volume_rms, 0) / features.length;
-  const pauseCount = features.reduce((sum, feature) => sum + feature.pause_count, 0);
-  const longPauseCount = features.reduce((sum, feature) => sum + feature.long_pause_count, 0);
   const speechSeconds = features.reduce((sum, feature) => sum + feature.speaking_duration_ms, 0) / 1000;
-  const pitchValues = features
-    .map((feature) => feature.pitch_variance)
-    .filter((value): value is number => Number.isFinite(value));
-  const pitchVariance = pitchValues.length > 0 ? pitchValues.reduce((sum, value) => sum + value, 0) / pitchValues.length : undefined;
 
   const hasLow = features.some((feature) => feature.feature_confidence === "low");
   const hasMedium = features.some((feature) => feature.feature_confidence === "medium");
@@ -609,11 +759,7 @@ const summarizeAudioFeaturesForQuestion = (entries: TranscriptEntry[]): AudioQue
 
   return {
     confidence,
-    avgVolume: Number(avgVolume.toFixed(5)),
-    pauseCount,
-    longPauseCount,
     speechSeconds: Number(speechSeconds.toFixed(2)),
-    pitchVariance: pitchVariance ? Number(pitchVariance.toFixed(2)) : undefined,
   };
 };
 
@@ -628,16 +774,6 @@ const computeAudioDeliveryBoost = (summary: AudioQuestionSummary): Pick<StrictDi
     clarityBoost += 0.15;
     communicationBoost += 0.2;
   }
-  if (summary.longPauseCount <= 1) {
-    communicationBoost += 0.15;
-  }
-  if (summary.pitchVariance && summary.pitchVariance > 20) {
-    communicationBoost += 0.1;
-  }
-  if (summary.avgVolume >= 0.02) {
-    communicationBoost += 0.1;
-  }
-
   const maxBoost = summary.confidence === "low" ? 0.25 : 0.6;
   return {
     clarity: Number(Math.min(maxBoost, clarityBoost).toFixed(2)),
@@ -693,12 +829,58 @@ const weightedScore = (dimensions: StrictDimensions): number => {
 
 const applyRubricBanding = (score: number, cap: number): number => {
   const capped = Math.min(score, cap);
+  if (cap <= 1) return clampScore(Math.min(1, capped));
   if (cap <= 2) return clampScore(Math.min(2, capped));
   if (cap <= 3) return clampScore(Math.min(3, capped));
+  if (capped < 1.5) return 1;
+  if (capped < 3.5) return capped < 2.5 ? 2 : 3;
   if (capped < 5.5) return capped < 4.5 ? 4 : 5;
-  if (capped < 6.7) return 6;
-  if (capped < 8.8) return capped < 7.8 ? 7 : 8;
-  return capped < 9.4 ? 9 : 10;
+  if (capped < 7.5) return capped < 6.5 ? 6 : 7;
+  if (capped < 8.5) return 8;
+  return capped < 9.5 ? 9 : 10;
+};
+
+const classifyDeliveryConfidence = async (input: {
+  speech_duration: number;
+  word_count: number;
+  answer_samples: string[];
+}): Promise<"High" | "Medium" | "Low"> => {
+  try {
+    const prompt = `Classify teaching delivery confidence using only these metrics.
+Input JSON:
+${JSON.stringify(input)}
+
+Rules:
+- Classify delivery confidence based on clarity and fluency of language, not pauses.
+- High: clear, structured, fluent language with minimal jumbled/filler phrasing.
+- Medium: understandable language with some uneven structure/fluency.
+- Low: unclear, jumbled, or heavily filler-driven language.
+
+Return strict JSON only:
+{"confidence":"High"}`;
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "llama-3.1-8b-instant",
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0,
+        response_format: { type: "json_object" },
+      }),
+    });
+    if (!response.ok) return "Medium";
+    const completion = await response.json();
+    const raw = String(completion?.choices?.[0]?.message?.content ?? "");
+    const parsed = safeParse(raw);
+    const confidence = String(parsed?.confidence ?? "").trim();
+    if (confidence === "High" || confidence === "Medium" || confidence === "Low") return confidence;
+    return "Medium";
+  } catch {
+    return "Medium";
+  }
 };
 
 const buildQuestionAnswerPairs = (
@@ -809,9 +991,6 @@ const buildStrictEvaluation = (
       audio_delivery_summary: {
         confidence: "none",
         speech_seconds: 0,
-        pause_count: 0,
-        long_pause_count: 0,
-        avg_volume_rms: 0,
       },
       stance_profile: {},
     };
@@ -849,22 +1028,6 @@ const buildStrictEvaluation = (
     negativeSignals = uniqueStrings([...negativeSignals, "self-correction observed"]);
   }
 
-  let correctionPenalty = 0;
-  if (pair.answerTurns.length > 1) {
-    const firstAnswer = pair.answerTurns[0].toLowerCase();
-    const laterAnswer = pair.answerTurns.slice(1).join(" ").toLowerCase();
-    const firstFlags = detectRedFlags(firstAnswer, pair.question);
-    const laterDetected = uniqueStrings([
-      ...toStringArray(llmEval?.relevant_keywords),
-      ...toStringArray(llmEval?.supporting_keywords),
-      ...toStringArray(llmEval?.expected_keywords),
-    ]);
-    if (firstFlags.length > 0 && laterDetected.length > 0 && (hasCorrectionPattern(laterAnswer) || laterDetected.length >= 2)) {
-      correctionPenalty = 1.2;
-      redFlags = uniqueStrings([...redFlags, "initial wrong answer later corrected (still penalized)"]);
-    }
-  }
-
   const heuristicDims = computeHeuristicDimensions(
     pair,
     detectedKeywords,
@@ -889,47 +1052,31 @@ const buildStrictEvaluation = (
     ),
   };
 
-  const penaltyMeta = getRedFlagPenaltyMeta(redFlags);
-  let scoreBeforeBand = clampScore(weightedScore(mergedDims) - penaltyMeta.penalty - correctionPenalty);
-  if (contradictionMeta.contradictions > 0) {
-    scoreBeforeBand = clampScore(scoreBeforeBand - Math.min(1.2, contradictionMeta.contradictions * 0.6));
-  }
-  if (contradictionMeta.selfCorrectionObserved) {
-    scoreBeforeBand = clampScore(scoreBeforeBand + 0.4);
-  }
-  if (redFlags.includes("lack of empathy")) {
-    mergedDims.empathy = Math.min(mergedDims.empathy, 4);
-  }
-  if (redFlags.includes("blaming student or parent") || redFlags.includes("wrong teaching method")) {
-    mergedDims.teaching_method = Math.min(mergedDims.teaching_method, 3);
-  }
-  if (redFlags.includes("irrelevant answer")) {
-    mergedDims.relevance = Math.min(mergedDims.relevance, 2);
-  }
-
-  scoreBeforeBand = Math.min(scoreBeforeBand, penaltyMeta.cap);
-  const finalScore = applyRubricBanding(scoreBeforeBand, penaltyMeta.cap);
+  // Keep score directly aligned to LLM output (human-readable 0-10 integer), with no secondary remapping.
+  const finalScore = Math.max(0, Math.min(10, Math.round(Number(llmEval?.score ?? 0))));
 
   if (finalScore <= 5 && missingConcepts.length < 2) {
     const llmWeaknessHints = uniqueStrings([
       ...toStringArray(llmEval?.weaknesses),
       ...toStringArray(llmEval?.negative_signals),
     ]).filter(isMeaningfulConcept);
-    missingConcepts = uniqueStrings([...missingConcepts, ...llmWeaknessHints]).slice(0, 10);
+    missingConcepts = filterMissingConceptsQuality([...missingConcepts, ...llmWeaknessHints], 3);
   }
 
-  const strengths = uniqueStrings(toStringArray(llmEval?.strengths)).slice(0, 3);
+  const strengths = filterObservableSignals(answer, toStringArray(llmEval?.strengths), 3);
   const weaknesses = uniqueStrings(toStringArray(llmEval?.weaknesses)).slice(0, 4);
 
   const feedbackDetail =
     keywordAnalysis.feedback ||
     sanitizeText(llmEval?.feedback) ||
     "The response was evaluated against an ideal tutor answer and checked for semantic alignment and teaching quality.";
-  missingConcepts = reconcileMissingConcepts(feedbackDetail, keywordAnalysis.relevantKeywords, missingConcepts);
+  missingConcepts = filterMissingConceptsQuality(
+    reconcileMissingConcepts(feedbackDetail, keywordAnalysis.relevantKeywords, missingConcepts),
+    3
+  );
   const reasoningBase = sanitizeText(llmEval?.reasoning) || "Score is based on relevance, empathy, teaching method, and communication quality.";
   const redFlagNote = redFlags.length > 0 ? ` Red flags: ${redFlags.join(", ")}.` : "";
-  const correctionNote = correctionPenalty > 0 ? " Candidate showed improvement later, but initial mistake was still penalized." : "";
-  const reasoning = `${reasoningBase}${redFlagNote}${correctionNote}`.trim();
+  const reasoning = `${reasoningBase}${redFlagNote}`.trim();
 
   return {
     score: finalScore,
@@ -953,10 +1100,6 @@ const buildStrictEvaluation = (
     audio_delivery_summary: {
       confidence: audioSummary.confidence,
       speech_seconds: audioSummary.speechSeconds,
-      pause_count: audioSummary.pauseCount,
-      long_pause_count: audioSummary.longPauseCount,
-      avg_volume_rms: audioSummary.avgVolume,
-      pitch_variance: audioSummary.pitchVariance,
     },
     stance_profile: stanceProfile,
   };
@@ -1013,7 +1156,8 @@ const toLegacyDimensions = (assessment: EnhancedAssessment) => {
 const buildEnhancedAssessment = (
   pairs: QuestionAnswerPair[],
   llmRows: LlmQuestionRow[],
-  llmOverall: { strengths: string[]; weaknesses: string[]; explanation: string }
+  llmOverall: { strengths: string[]; weaknesses: string[]; explanation: string },
+  transcript: TranscriptEntry[]
 ): EnhancedAssessment => {
   const context: EvalContext = {
     previousStances: [],
@@ -1039,11 +1183,14 @@ const buildEnhancedAssessment = (
   });
 
   const questionScores = strictRows.map((row) => row.strict.score);
-  const overallScoreRaw =
+  const avg =
     questionScores.length > 0
       ? questionScores.reduce((sum, score) => sum + score, 0) / questionScores.length
       : 0;
-  const overallScore = clampScore(overallScoreRaw);
+  const overallScore = Number(avg.toFixed(1));
+  console.log("FINAL PER QUESTION SCORES:", questionScores);
+  console.log("EXPECTED AVG:", avg);
+  console.log("FINAL OVERALL SCORE:", overallScore);
 
   const strictDimsAvg = strictRows.reduce(
     (acc, row) => {
@@ -1083,18 +1230,56 @@ const buildEnhancedAssessment = (
     strictRows.flatMap((row) => row.strict.weaknesses).filter(Boolean)
   ).slice(0, 6);
 
-  const strengths = uniqueStrings([...llmOverall.strengths, ...autoStrengths]).slice(0, 6);
-  const improvements = uniqueStrings([...llmOverall.weaknesses, ...autoWeaknesses, ...allRedFlags]).slice(0, 6);
+  const highRows = strictRows.filter((row) => row.strict.score >= 7);
+  const lowRows = strictRows.filter((row) => row.strict.score < 6);
+  const weightedStrengths = uniqueStrings(
+    highRows.flatMap((row) => row.strict.strengths).filter(Boolean).map(normalizeSignal)
+  );
+  const weightedWeaknesses = uniqueStrings(
+    lowRows
+      .flatMap((row) => [...row.strict.missing_concepts, ...row.strict.negative_signals, ...row.strict.weaknesses])
+      .filter(Boolean)
+      .map(normalizeSignal)
+  );
+
+  let strengths = uniqueStrings([
+    ...llmOverall.strengths.map(normalizeSignal),
+    ...weightedStrengths,
+    ...autoStrengths.map(normalizeSignal),
+  ]);
+  let improvements = uniqueStrings([
+    ...llmOverall.weaknesses.map(normalizeSignal),
+    ...weightedWeaknesses,
+    ...autoWeaknesses.map(normalizeSignal),
+    ...allRedFlags.map(normalizeSignal),
+  ]);
+
+  const strengthSet = new Set(strengths.map((s) => normalizeSignal(s)));
+  const weaknessSet = new Set(improvements.map((w) => normalizeSignal(w)));
+  const overlaps = Array.from(strengthSet).filter((s) => weaknessSet.has(s));
+  for (const item of overlaps) {
+    if (overallScore >= 6) {
+      improvements = improvements.filter((w) => normalizeSignal(w) !== item);
+    } else if (overallScore < 6) {
+      strengths = strengths.filter((s) => normalizeSignal(s) !== item);
+    } else {
+      strengths = strengths.filter((s) => normalizeSignal(s) !== item);
+      improvements = improvements.filter((w) => normalizeSignal(w) !== item);
+    }
+  }
+  strengths = uniqueStrings(strengths).slice(0, 4);
+  improvements = uniqueStrings(improvements).slice(0, 4);
 
   const explanation =
     sanitizeText(llmOverall.explanation) ||
-    `Evaluation used strict scoring with red-flag penalties across ${strictRows.length} answers. Harmful or low-empathy behavior was explicitly capped and penalized.`;
+    `Assessment generated from ${strictRows.length} evaluated answers using semantic tutor-response analysis.`;
 
   const questions: QuestionEvaluation[] = strictRows.map(({ pair, strict }) => ({
     question: pair.question,
     answer: pair.answer || "No answer captured.",
     score: strict.score,
     feedback: strict.feedback || strict.reasoning,
+    strengthSignals: strict.strengths,
     detectedKeywords: strict.detected_keywords,
     relevantKeywords: strict.relevant_keywords,
     supportingKeywords: strict.supporting_keywords,
@@ -1110,14 +1295,22 @@ const buildEnhancedAssessment = (
       ? {
           confidence: strict.audio_delivery_summary.confidence,
           speechSeconds: strict.audio_delivery_summary.speech_seconds,
-          pauseCount: strict.audio_delivery_summary.pause_count,
-          longPauseCount: strict.audio_delivery_summary.long_pause_count,
-          avgVolume: strict.audio_delivery_summary.avg_volume_rms,
-          pitchVariance: strict.audio_delivery_summary.pitch_variance,
         }
       : undefined,
     strictEvaluation: strict,
   }));
+
+  const candidateTurns = transcript.filter((t) => t.role === "candidate" && t.content.trim().length > 0);
+  const totalWords = candidateTurns.reduce((sum, t) => sum + t.content.trim().split(/\s+/).length, 0);
+  const avgWords = candidateTurns.length ? totalWords / candidateTurns.length : 0;
+  const totalSpeechSeconds = strictRows.reduce(
+    (sum, row) => sum + (row.strict.audio_delivery_summary?.speech_seconds || 0),
+    0
+  );
+  const avgResponseTime = strictRows.length ? totalSpeechSeconds / strictRows.length : 0;
+  const confidenceBase = clampScore((avgWords / 20) * 6 + (overallScore / 10) * 4);
+  console.log("FINAL STRENGTHS:", strengths);
+  console.log("FINAL WEAKNESSES:", improvements);
 
   return {
     overallScore,
@@ -1126,14 +1319,97 @@ const buildEnhancedAssessment = (
     strengths,
     improvements,
     explanation,
+    summary_explanation: "",
     questions,
     redFlags: allRedFlags,
     consistencyScore,
+    delivery_insights: {
+      avg_words: Number(avgWords.toFixed(1)),
+      avg_response_time: Number(avgResponseTime.toFixed(1)),
+      total_speech_duration: Number(totalSpeechSeconds.toFixed(1)),
+      confidence_score: Number(confidenceBase.toFixed(1)),
+      confidence: "Medium",
+    },
   };
+};
+
+const generateSummaryExplanation = async (assessment: EnhancedAssessment): Promise<string> => {
+  try {
+    const qaStringsForSummary = assessment.questions
+      .map((q, i) => `Q${i + 1}: ${q.question} - Score: ${q.score}/10`)
+      .join("\n");
+
+    const strengthsStr = assessment.strengths.join(", ") || "None captured";
+    const weaknessesStr = assessment.improvements.join(", ") || "None captured";
+
+    const prompt = `You are an expert tutor evaluator.
+
+Given a tutor candidate's assessment results, write concise realistic feedback:
+- 2 strengths summary sentences
+- 2 weaknesses summary sentences
+- reference specific behaviors from the evidence
+
+Be specific, behavior-grounded, and not generic.
+
+Assessment Data:
+- Overall Score: ${assessment.overallScore}/10
+- Recommendation: ${assessment.recommendation}
+- Strengths: ${strengthsStr}
+- Areas for Improvement: ${weaknessesStr}
+- Sample Questions Evaluated:
+${qaStringsForSummary}
+
+Write ONLY the 4 sentences, no headings or labels.`;
+
+    console.log("=== GENERATING SUMMARY EXPLANATION ===");
+    console.log("Prompt:", prompt);
+
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "llama-3.1-8b-instant",
+        messages: [
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+        temperature: 0.5,
+        max_tokens: 300,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.warn("SUMMARY EXPLANATION: LLM call failed, using fallback:", errorText);
+      return `The candidate showed clear explanation structure and some useful pedagogy moves in multiple answers. The candidate also demonstrated moments of empathy when describing student support. The score was limited by shallow depth in parts of the teaching method and missing diagnostic checks. The score was also reduced where adaptation to learner confusion or distraction was not consistently specific.`;
+    }
+
+    const completion = await response.json();
+    const explanation = String(completion?.choices?.[0]?.message?.content ?? "").trim();
+
+    if (!explanation || explanation.length === 0) {
+      console.warn("SUMMARY EXPLANATION: Empty response, using fallback");
+      return `The candidate showed clear explanation structure and some useful pedagogy moves in multiple answers. The candidate also demonstrated moments of empathy when describing student support. The score was limited by shallow depth in parts of the teaching method and missing diagnostic checks. The score was also reduced where adaptation to learner confusion or distraction was not consistently specific.`;
+    }
+
+    console.log("=== GENERATED EXPLANATION ===");
+    console.log(explanation);
+    return explanation;
+  } catch (error) {
+    console.error("SUMMARY EXPLANATION ERROR:", error);
+    return `The candidate showed clear explanation structure and some useful pedagogy moves in multiple answers. The candidate also demonstrated moments of empathy when describing student support. The score was limited by shallow depth in parts of the teaching method and missing diagnostic checks. The score was also reduced where adaptation to learner confusion or distraction was not consistently specific.`;
+  }
 };
 
 export async function POST(request: NextRequest) {
   try {
+    console.log("/api/assess HIT");
+    console.log("GROQ KEY LOADED:", !!process.env.GROQ_API_KEY);
     const { sessionId, transcript, questionsAsked } = await request.json();
 
     if (!sessionId || !Array.isArray(transcript)) {
@@ -1160,75 +1436,189 @@ export async function POST(request: NextRequest) {
       .filter((entry: TranscriptEntry) => entry?.role && typeof entry.content === "string")
       .map((entry: TranscriptEntry) => ({
         role: entry.role,
-        content: entry.content.trim(),
+        content: entry.role === "candidate" ? cleanTranscriptContent(entry.content.trim()) : entry.content.trim(),
         timestamp: entry.timestamp,
         audio_features: entry.audio_features,
       }));
 
     const qaPairs = buildQuestionAnswerPairs(safeTranscript, mainQuestions);
 
-    const formattedQuestions = qaPairs
-      .map((pair, idx) => {
-        const audioSummary = summarizeAudioFeaturesForQuestion(pair.answerEntries || []);
-        const audioLine =
-          audioSummary.confidence === "none"
-            ? "Audio features: unavailable"
-            : `Audio features: confidence=${audioSummary.confidence}, speech_seconds=${audioSummary.speechSeconds}, pauses=${audioSummary.pauseCount}, long_pauses=${audioSummary.longPauseCount}, avg_volume_rms=${audioSummary.avgVolume}${audioSummary.pitchVariance ? `, pitch_variance=${audioSummary.pitchVariance}` : ""}`;
-        return `${idx + 1}. Question: ${pair.question}\nAnswer: ${pair.answer || "No answer captured."}\n${audioLine}`;
-      })
-      .join("\n\n");
-
-    const formattedTranscript = safeTranscript
-      .map((t: { role: string; content: string }) => `${t.role === "ai" ? "Interviewer" : "Candidate"}: ${t.content}`)
-      .join("\n\n");
+    console.log("QA COUNT:", qaPairs.length);
+    qaPairs.forEach((q, i) => {
+      console.log(i, q.question, q.answer?.length || 0);
+    });
 
     let llmQuestions: LlmQuestionRow[] = [];
     let llmOverallNotes: Record<string, unknown> = {};
     try {
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "llama-3.3-70b",
-          messages: [
-            { role: "system", content: ASSESSMENT_PROMPT },
-            {
-              role: "user",
-              content: `Evaluate these question-answer pairs strictly:\n\n${formattedQuestions}\n\nFull transcript for evidence:\n${formattedTranscript}`,
+      const perQuestionResults = await Promise.all(
+        qaPairs.map(async (pair) => {
+          let isFallback = false;
+          console.log("==== EVALUATION START ====");
+          console.log("QA PAIR:", {
+            question: pair.question,
+            answer_length: pair.answer?.length || 0,
+          });
+          const prompt = buildPerQuestionPrompt(pair.question, pair.answer || "No answer captured.");
+          const deliveryInput = summarizeAudioFeaturesForQuestion(pair.answerEntries || []);
+          const answerText = pair.answer || "";
+          const wordCount = answerText.trim() ? answerText.trim().split(/\s+/).length : 0;
+          console.log("DELIVERY INPUT:", {
+            speech_duration: deliveryInput.speechSeconds,
+            word_count: wordCount,
+          });
+          console.log("CALLING LLM...");
+          const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+              "Content-Type": "application/json",
             },
-          ],
-          temperature: 0.1,
-          max_tokens: 2200,
-          response_format: { type: "json_object" },
-        }),
-      });
+            body: JSON.stringify({
+              model: "llama-3.1-8b-instant",
+              messages: [
+                {
+                  role: "user",
+                  content: `${prompt}
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Groq assessment error (fallback to heuristic scoring):", errorText);
-      } else {
-        const llmResult = await response.json();
-        const rawContent = String(llmResult?.choices?.[0]?.message?.content ?? "");
-        console.log("RAW LLM:", rawContent);
-        const llmRaw = safeParse(rawContent);
-        console.log("PARSED:", llmRaw);
-        llmQuestions = Array.isArray(llmRaw?.questions) ? (llmRaw.questions as LlmQuestionRow[]) : [];
-        llmOverallNotes =
-          llmRaw?.overall_notes && typeof llmRaw.overall_notes === "object"
-            ? (llmRaw.overall_notes as Record<string, unknown>)
-            : {};
+Delivery metrics:
+{
+  "speech_duration": ${deliveryInput.speechSeconds},
+  "word_count": ${wordCount}
+}`,
+                },
+              ],
+              temperature: 0.3,
+              response_format: { type: "json_object" },
+            }),
+          });
+
+          if (!response.ok) {
+            const errorText = await response.text();
+            isFallback = true;
+            console.warn("FALLBACK USED");
+            console.log("USING FALLBACK:", isFallback);
+            console.error("ASSESS ERROR: Groq question-level error:", errorText);
+            return null;
+          }
+
+          const completion = await response.json();
+          const raw = String(completion?.choices?.[0]?.message?.content ?? "");
+          console.log("RAW LLM RESPONSE:", raw);
+
+          let parsed: Record<string, unknown> | null = null;
+          try {
+            parsed = JSON.parse(raw) as Record<string, unknown>;
+          } catch (err) {
+            isFallback = true;
+            console.warn("FALLBACK USED");
+            console.error("ASSESS ERROR: JSON PARSE FAILED:", raw);
+            parsed = null;
+          }
+          console.log("PARSED RESPONSE:", parsed);
+
+          const parsedScore = Number(parsed?.score);
+          if (!parsed || Number.isNaN(parsedScore)) {
+            isFallback = true;
+            console.warn("FALLBACK USED");
+            console.log("USING FALLBACK:", isFallback);
+            console.log("FINAL SCORE:", "fallback");
+            console.error("LLM FAILED - FALLBACK TRIGGERED");
+            console.error("ASSESS ERROR: LLM INVALID OUTPUT:", raw);
+            return {
+              error: "LLM evaluation failed",
+              debug: raw,
+            } as const;
+          }
+          const finalScore = Math.round(Number(parsedScore));
+          const safeScore = Math.max(0, Math.min(10, finalScore));
+          const relevantKeywords = filterKeywordsFromAnswer(answerText, toStringArray(parsed.relevant_keywords), 4).slice(0, 4);
+          const irrelevantKeywords = filterKeywordsFromAnswer(answerText, toStringArray(parsed.irrelevant_keywords), 2);
+          const missingConcepts = filterMissingConceptsQuality(toStringArray(parsed.missing_concepts), 3);
+          const negativeSignals = uniqueStrings(toStringArray(parsed.negative_signals));
+          const strengthSignals = filterObservableSignals(answerText, toStringArray(parsed.strength_signals), 3);
+          console.log("USING FALLBACK:", isFallback);
+          console.log("FINAL SCORE:", safeScore);
+          return {
+            question: pair.question,
+            answer: pair.answer,
+            evaluation: {
+              score: safeScore,
+              feedback: sanitizeText(parsed.feedback, "No feedback provided"),
+              relevant_keywords: relevantKeywords,
+              irrelevant_keywords: irrelevantKeywords,
+              missing_concepts: missingConcepts,
+              negative_signals: negativeSignals,
+              detected_keywords: relevantKeywords,
+              supporting_keywords: [],
+              harmful_signals: negativeSignals,
+              expected_keywords: [],
+              ideal_answer: "",
+              concept_quality_flags: [],
+              behavioral_flags: [],
+              strengths: strengthSignals,
+              weaknesses: [...missingConcepts, ...negativeSignals].slice(0, 4),
+              red_flags: [],
+              reasoning: sanitizeText(parsed.feedback, "No reasoning provided"),
+              dimensions: {
+                clarity: safeScore,
+                relevance: safeScore,
+                empathy: safeScore,
+                teaching_method: safeScore,
+                communication: safeScore,
+              },
+            } as Partial<StrictQuestionEvaluation>,
+          } satisfies LlmQuestionRow;
+        })
+      );
+
+      const failedEval = perQuestionResults.find(
+        (row) => row && typeof row === "object" && "error" in row
+      ) as { error: string; debug: string } | undefined;
+      if (failedEval) {
+        return NextResponse.json(failedEval, { status: 500 });
       }
+
+      llmQuestions = perQuestionResults.reduce<LlmQuestionRow[]>((acc, row) => {
+        if (row && typeof row === "object" && !("error" in row) && typeof row.question === "string") {
+          acc.push(row as LlmQuestionRow);
+        }
+        return acc;
+      }, []);
+      llmOverallNotes = {};
     } catch (llmError) {
-      console.error("Groq assessment request failed (fallback to heuristic scoring):", llmError);
+      console.warn("FALLBACK USED");
+      console.error("ASSESS ERROR: Groq assessment request failed:", llmError);
     }
 
     const enhancedAssessment = buildEnhancedAssessment(qaPairs, llmQuestions, {
       strengths: toStringArray(llmOverallNotes.strengths),
       weaknesses: toStringArray(llmOverallNotes.weaknesses),
       explanation: sanitizeText(llmOverallNotes.explanation),
+    }, safeTranscript);
+
+    if (enhancedAssessment.delivery_insights) {
+      const deliveryConfidence = await classifyDeliveryConfidence({
+        speech_duration: Number(enhancedAssessment.delivery_insights.total_speech_duration || 0),
+        word_count: Math.round(
+          (enhancedAssessment.delivery_insights.avg_words || 0) * Math.max(1, enhancedAssessment.questions.length)
+        ),
+        answer_samples: enhancedAssessment.questions.map((q) => q.answer).filter(Boolean).slice(0, 4),
+      });
+      enhancedAssessment.delivery_insights.confidence = deliveryConfidence;
+      enhancedAssessment.delivery_insights.confidence_score =
+        deliveryConfidence === "High" ? 8.5 : deliveryConfidence === "Medium" ? 6 : 3.5;
+    }
+
+    enhancedAssessment.questions.forEach((q) => {
+      console.log("==== FINAL EVAL OBJECT ====");
+      console.log({
+        score: q.score,
+        feedback: q.feedback,
+        keywords: q.relevantKeywords,
+        strengths: enhancedAssessment.strengths,
+        weaknesses: enhancedAssessment.improvements,
+      });
     });
 
     const legacyRecommendation = getLegacyRecommendation(enhancedAssessment.overallScore);
@@ -1246,7 +1636,7 @@ export async function POST(request: NextRequest) {
 
     const { error } = await supabase.from("assessments").insert(legacyPayload).select().single();
     if (error) {
-      console.error("Save assessment error (continuing with response payload):", error);
+      console.error("ASSESS ERROR: Save assessment error (continuing with response payload):", error);
     }
 
     const { error: sessionUpdateError } = await supabase
@@ -1254,12 +1644,15 @@ export async function POST(request: NextRequest) {
       .update({ status: "completed", completed_at: new Date().toISOString() })
       .eq("id", sessionId);
     if (sessionUpdateError) {
-      console.error("Session completion update error (continuing):", sessionUpdateError);
+      console.error("ASSESS ERROR: Session completion update error (continuing):", sessionUpdateError);
     }
+
+    // Generate LLM-powered summary explanation for "Why this score?" section
+    enhancedAssessment.summary_explanation = await generateSummaryExplanation(enhancedAssessment);
 
     return NextResponse.json(enhancedAssessment);
   } catch (error) {
-    console.error("Assessment error:", error);
+    console.error("ASSESS ERROR:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

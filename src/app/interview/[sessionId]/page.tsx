@@ -9,6 +9,7 @@ import { AIWaveform } from "@/components/interview/AIWaveform";
 import { TranscriptPanel } from "@/components/interview/TranscriptPanel";
 import { CameraFeed } from "@/components/interview/CameraFeed";
 import { useAudioRecorder } from "@/hooks/useAudioRecorder";
+import { useAudioFeatures } from "@/hooks/useAudioFeatures";
 import { useSilenceDetection } from "@/hooks/useSilenceDetection";
 import { useTTS } from "@/hooks/useTTS";
 import { formatDuration } from "@/lib/utils";
@@ -38,9 +39,11 @@ export default function InterviewPage({
   const [showTip, setShowTip] = useState(true);
   const [showQuitModal, setShowQuitModal] = useState(false);
   const [isExiting, setIsExiting] = useState(false);
+  const [isPreparingResults, setIsPreparingResults] = useState(false);
 
   const { isRecording, audioStream, startRecording, stopRecording, error: micError } = useAudioRecorder();
   const { isSpeaking, speak, stop: stopSpeaking } = useTTS();
+  const { resetTurn, finalizeTurn } = useAudioFeatures(audioStream, isRecording);
   const timerRef = useRef<NodeJS.Timeout>();
   const showUserWaveform = isRecording;
 
@@ -99,11 +102,12 @@ export default function InterviewPage({
       .catch(() => setMicPermission(false));
   }, []);
 
-  const addToTranscript = useCallback((role: "ai" | "candidate", content: string) => {
+  const addToTranscript = useCallback((role: "ai" | "candidate", content: string, audioFeatures?: TranscriptEntry["audio_features"]) => {
     const entry: TranscriptEntry = {
       role,
       content,
       timestamp: new Date().toISOString(),
+      ...(audioFeatures ? { audio_features: audioFeatures } : {}),
     };
     setTranscript((prev) => [...prev, entry]);
     return entry;
@@ -143,10 +147,11 @@ export default function InterviewPage({
     setCurrentQuestion(text);
     await speak(text);
     const started = await startRecording();
+    if (started) resetTurn();
     setStatus(started ? "listening" : "idle");
-  }, [speak, startRecording, addToTranscript]);
+  }, [speak, startRecording, addToTranscript, resetTurn]);
 
-  const processResponse = useCallback(async (audioBlob: Blob) => {
+  const processResponse = useCallback(async (audioBlob: Blob, audioFeatures?: TranscriptEntry["audio_features"]) => {
     setStatus("processing");
 
     try {
@@ -171,13 +176,21 @@ export default function InterviewPage({
         return;
       }
 
-      addToTranscript("candidate", text);
-      const newTranscript = [...transcript, { role: "candidate" as const, content: text, timestamp: new Date().toISOString() }];
+      addToTranscript("candidate", text, audioFeatures);
+      const newTranscript = [
+        ...transcript,
+        {
+          role: "candidate" as const,
+          content: text,
+          timestamp: new Date().toISOString(),
+          ...(audioFeatures ? { audio_features: audioFeatures } : {}),
+        },
+      ];
       await saveProgress(newTranscript);
 
       // Check if answer is too short
       const wordCount = text.trim().split(/\s+/).length;
-      if (wordCount < 5 && followUpCount < 1) {
+      if (wordCount < 5 && followUpCount < 2) {
         setFollowUpCount((c) => c + 1);
         await speakAndRecord("Could you tell me a bit more about that?");
         return;
@@ -192,6 +205,7 @@ export default function InterviewPage({
           currentQuestion,
           candidateName: session?.candidate?.name,
           stage,
+          forceFollowUp: stage === "core" && followUpCount < 1,
         }),
       });
 
@@ -220,6 +234,13 @@ export default function InterviewPage({
   }, [transcript, currentQuestion, session, stage, followUpCount, addToTranscript, saveProgress, speakAndRecord]);
 
   const moveToNextQuestion = useCallback(async () => {
+    // Enforce at least one follow-up for each core question.
+    if (stage === "core" && followUpCount < 1) {
+      setFollowUpCount((c) => c + 1);
+      await speakAndRecord("Before we move on, can you go one level deeper and give a concrete step-by-step example?");
+      return;
+    }
+
     setFollowUpCount(0);
 
     if (stage === "icebreaker") {
@@ -234,13 +255,19 @@ export default function InterviewPage({
         const question = session?.questions_asked?.[nextIndex];
         await speakAndRecord(question);
       } else {
+        // Keep conversation depth for realistic duration target before wrap-up.
+        if (elapsedTime < 480) {
+          setFollowUpCount((c) => c + 1);
+          await speakAndRecord("Before the final question, share one more real classroom moment and how you adapted your teaching.");
+          return;
+        }
         setStage("wrapup");
         await speakAndRecord(WRAPUP_QUESTION);
       }
     } else if (stage === "wrapup") {
       await completeInterview();
     }
-  }, [stage, questionIndex, session, speakAndRecord]);
+  }, [stage, followUpCount, questionIndex, session, speakAndRecord, elapsedTime]);
 
   const completeInterview = useCallback(async () => {
     setStage("complete");
@@ -248,15 +275,19 @@ export default function InterviewPage({
     setCameraEnabled(false);
     
     const closingMessage = `That's everything! Thank you so much, ${session?.candidate?.name}. Your responses have been recorded and our team will be in touch within 2 business days.`;
-    addToTranscript("ai", closingMessage);
+    const closingEntry = addToTranscript("ai", closingMessage);
+    const finalTranscript = [...transcript, closingEntry];
     await speak(closingMessage);
+
+    // Start showing the result preparation screen
+    setIsPreparingResults(true);
 
     // Save final transcript and trigger assessment
     await fetch(`/api/sessions/${params.sessionId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        transcript,
+        transcript: finalTranscript,
         status: "completed",
         completed_at: new Date().toISOString(),
         duration_seconds: elapsedTime,
@@ -269,7 +300,7 @@ export default function InterviewPage({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sessionId: params.sessionId,
-        transcript,
+        transcript: finalTranscript,
         questionsAsked: session?.questions_asked || [],
       }),
     });
@@ -308,11 +339,12 @@ export default function InterviewPage({
 
     const blob = await stopRecording();
     if (blob) {
-      await processResponse(blob);
+      const audioFeatures = finalizeTurn();
+      await processResponse(blob, audioFeatures);
       return;
     }
     setStatus("listening");
-  }, [isRecording, processResponse, startRecording, stopRecording]);
+  }, [isRecording, processResponse, startRecording, stopRecording, finalizeTurn]);
 
   const getProgress = () => {
     const stages = { welcome: 0, icebreaker: 20, core: 30, wrapup: 90, complete: 100 };
@@ -642,6 +674,61 @@ export default function InterviewPage({
               </Button>
             </div>
           </div>
+        </div>
+      )}
+
+      {isPreparingResults && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gradient-to-br from-purple-900/95 to-purple-800/95 backdrop-blur-md">
+          <div className="flex flex-col items-center justify-center space-y-6 text-center">
+            {/* Animated Loading Spinner */}
+            <div className="relative w-20 h-20">
+              <div className="absolute inset-0 rounded-full border-4 border-purple-300/30 border-t-purple-400" style={{
+                animation: 'spin 2s linear infinite'
+              }} />
+              <div className="absolute inset-2 rounded-full border-3 border-purple-400/40 border-t-purple-300" style={{
+                animation: 'spin 3s linear infinite reverse'
+              }} />
+              <Loader2 className="absolute inset-0 m-auto h-8 w-8 text-purple-300 animate-pulse" />
+            </div>
+
+            {/* Main Text */}
+            <div className="space-y-2">
+              <h2 className="text-3xl font-bold text-white">Preparing Your Results</h2>
+              <p className="text-lg text-purple-100">Our AI is analyzing your interview...</p>
+            </div>
+
+            {/* Progress Steps */}
+            <div className="space-y-3 w-full max-w-sm">
+              <div className="flex items-center gap-3 text-purple-100">
+                <div className="w-8 h-8 rounded-full bg-purple-500 flex items-center justify-center text-white text-sm font-bold">✓</div>
+                <span>Interview recorded</span>
+              </div>
+              <div className="flex items-center gap-3 text-purple-200 animate-pulse">
+                <div className="w-8 h-8 rounded-full bg-purple-600 flex items-center justify-center">
+                  <div className="w-2 h-2 rounded-full bg-purple-300 animate-bounce" />
+                </div>
+                <span>Evaluating responses</span>
+              </div>
+              <div className="flex items-center gap-3 text-purple-300">
+                <div className="w-8 h-8 rounded-full border-2 border-purple-400" />
+                <span>Generating feedback</span>
+              </div>
+            </div>
+
+            {/* Status Message */}
+            <p className="text-sm text-purple-200 mt-4">This usually takes 15-30 seconds...</p>
+          </div>
+
+          <style>{`
+            @keyframes spin {
+              from { transform: rotate(0deg); }
+              to { transform: rotate(360deg); }
+            }
+            @keyframes bounce {
+              0%, 100% { transform: scale(1); }
+              50% { transform: scale(1.2); }
+            }
+          `}</style>
         </div>
       )}
     </main>

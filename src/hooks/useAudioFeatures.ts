@@ -61,6 +61,7 @@ export function useAudioFeatures(audioStream: MediaStream | null, isRecording: b
   const speakingDurationRef = useRef(0);
   const isInPauseRef = useRef(false);
   const pauseStartRef = useRef<number | null>(null);
+  const lastPauseEndRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number | null>(null);
   const warningsRef = useRef<string[]>([]);
 
@@ -75,6 +76,7 @@ export function useAudioFeatures(audioStream: MediaStream | null, isRecording: b
     speakingDurationRef.current = 0;
     isInPauseRef.current = false;
     pauseStartRef.current = null;
+    lastPauseEndRef.current = null;
     lastFrameTimeRef.current = null;
     warningsRef.current = [];
   }, []);
@@ -146,17 +148,23 @@ export function useAudioFeatures(audioStream: MediaStream | null, isRecording: b
       const silenceThreshold = 0.015;
       if (rms < silenceThreshold) {
         if (!isInPauseRef.current) {
-          isInPauseRef.current = true;
-          pauseStartRef.current = now;
-          pauseCountRef.current += 1;
+          const minGapMs = 500;
+          if (!lastPauseEndRef.current || now - lastPauseEndRef.current >= minGapMs) {
+            isInPauseRef.current = true;
+            pauseStartRef.current = now;
+          }
         }
       } else if (isInPauseRef.current) {
         const pauseDuration = pauseStartRef.current ? now - pauseStartRef.current : 0;
-        if (pauseDuration >= 1200) {
-          longPauseCountRef.current += 1;
+        if (pauseDuration > 300) {
+          pauseCountRef.current += 1;
+          if (pauseDuration > 1500) {
+            longPauseCountRef.current += 1;
+          }
         }
         isInPauseRef.current = false;
         pauseStartRef.current = null;
+        lastPauseEndRef.current = now;
       }
 
       try {
@@ -203,6 +211,9 @@ export function useAudioFeatures(audioStream: MediaStream | null, isRecording: b
       frameCount,
       warnings: warningsRef.current,
     });
+    const maxPauses = Math.max(0, Math.floor(speakingDurationRef.current / 500));
+    const clampedPauseCount = Math.min(pauseCountRef.current, maxPauses);
+    const clampedLongPauseCount = Math.min(longPauseCountRef.current, clampedPauseCount);
 
     return {
       avg_volume_rms: Number(avgVolume.toFixed(5)),
@@ -211,8 +222,8 @@ export function useAudioFeatures(audioStream: MediaStream | null, isRecording: b
       pitch_variance: pitchVariance ? Number(pitchVariance.toFixed(2)) : undefined,
       pitch_clarity_mean: pitchClarityMean ? Number(pitchClarityMean.toFixed(3)) : undefined,
       voiced_ratio: Number(voicedRatio.toFixed(3)),
-      pause_count: pauseCountRef.current,
-      long_pause_count: longPauseCountRef.current,
+      pause_count: clampedPauseCount,
+      long_pause_count: clampedLongPauseCount,
       speaking_duration_ms: Math.round(speakingDurationRef.current),
       feature_confidence: confidence,
       device_warnings: warningsRef.current.length > 0 ? Array.from(new Set(warningsRef.current)) : undefined,

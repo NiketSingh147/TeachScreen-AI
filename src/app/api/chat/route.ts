@@ -36,7 +36,8 @@ IMPORTANT: Your follow-up questions should feel like natural curiosity, not inte
 
 export async function POST(request: NextRequest) {
   try {
-    const { transcript, currentQuestion, candidateName, stage } = await request.json();
+    console.log("GROQ KEY LOADED:", !!process.env.GROQ_API_KEY);
+    const { transcript, currentQuestion, candidateName, stage, forceFollowUp } = await request.json();
 
     // Build conversation context with more detail
     const recentExchanges = transcript.slice(-6); // Last 3 exchanges for context
@@ -77,6 +78,13 @@ Remember: Make them feel like you're genuinely interested in their story, not ju
 Respond with JSON only.`,
     });
 
+    if (forceFollowUp) {
+      messages.push({
+        role: "user",
+        content: "You MUST generate one probing follow-up question for this answer. Set needsFollowUp=true and moveOn=false.",
+      });
+    }
+
     const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -84,7 +92,7 @@ Respond with JSON only.`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: "llama-3.3-70b-versatile",
+        model: "llama-3.1-8b-instant",
         messages,
         temperature: 0.75,
         max_tokens: 400,
@@ -101,9 +109,17 @@ Respond with JSON only.`,
     const result = await response.json();
     const aiResponse = JSON.parse(result.choices[0].message.content);
 
+    if (forceFollowUp) {
+      aiResponse.needsFollowUp = true;
+      aiResponse.moveOn = false;
+      if (!aiResponse.followUpQuestion || typeof aiResponse.followUpQuestion !== "string") {
+        aiResponse.followUpQuestion = "Can you walk me through a specific example step-by-step so I can understand your teaching approach better?";
+      }
+    }
+
     return NextResponse.json(aiResponse);
   } catch (error) {
-    console.error("Chat error:", error);
+    console.error("CHAT ERROR:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

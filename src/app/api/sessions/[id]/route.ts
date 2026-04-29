@@ -18,7 +18,18 @@ export async function GET(
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    return NextResponse.json(session);
+    const orderedTranscript = Array.isArray(session.transcript)
+      ? [...session.transcript].sort((a: any, b: any) => {
+          const ta = new Date(a?.timestamp || 0).getTime();
+          const tb = new Date(b?.timestamp || 0).getTime();
+          return ta - tb;
+        })
+      : session.transcript;
+
+    return NextResponse.json({
+      ...session,
+      transcript: orderedTranscript,
+    });
   } catch (error) {
     console.error("Get session error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

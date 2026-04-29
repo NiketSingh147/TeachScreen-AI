@@ -14,6 +14,7 @@ type ResultQuestion = {
   answer: string;
   score: number;
   feedback: string;
+  strengthSignals: string[];
   detectedKeywords: string[];
   relevantKeywords: string[];
   irrelevantKeywords: string[];
@@ -23,10 +24,6 @@ type ResultQuestion = {
   deliveryMetrics?: {
     confidence: "low" | "medium" | "high" | "none";
     speechSeconds: number;
-    pauseCount: number;
-    longPauseCount: number;
-    avgVolume: number;
-    pitchVariance?: number;
   };
 };
 
@@ -37,7 +34,15 @@ type ResultPayload = {
   strengths: string[];
   improvements: string[];
   explanation: string;
+  summary_explanation?: string;
   questions: ResultQuestion[];
+  deliveryInsights?: {
+    avg_words: number;
+    avg_response_time: number;
+    total_speech_duration: number;
+    confidence_score: number;
+    confidence?: "High" | "Medium" | "Low";
+  };
 };
 
 const DEFAULT_DIMENSIONS: Record<DimensionKey, number> = {
@@ -59,7 +64,7 @@ const DIMENSION_LABELS: Record<DimensionKey, string> = {
 const clampScore = (score: unknown): number => {
   const value = Number(score);
   if (Number.isNaN(value)) return 0;
-  return Math.max(0, Math.min(10, Number(value.toFixed(1))));
+  return Math.max(0, Math.min(10, value));
 };
 
 const scoreColorClasses = (score: number) => {
@@ -138,6 +143,7 @@ const normalizeLegacyAssessment = (assessment: any, transcript: any[], mainQuest
       answer: answer || "No captured answer for this question.",
       score: overallScore,
       feedback: "Detailed per-question feedback was unavailable for this session refresh.",
+      strengthSignals: [],
       detectedKeywords: [],
       relevantKeywords: [],
       irrelevantKeywords: [],
@@ -154,12 +160,15 @@ const normalizeLegacyAssessment = (assessment: any, transcript: any[], mainQuest
         answer: typeof q?.answer === "string" ? q.answer : "No answer captured.",
         score: clampScore(q?.score),
         feedback: typeof q?.feedback === "string" ? q.feedback : "No additional feedback.",
+        strengthSignals: toStringArray(q?.strengthSignals).length
+          ? toStringArray(q?.strengthSignals)
+          : toStringArray(q?.strength_signals),
         detectedKeywords: toStringArray(q?.detectedKeywords),
         relevantKeywords: toStringArray(q?.relevantKeywords),
         irrelevantKeywords: toStringArray(q?.irrelevantKeywords),
         expectedKeywords: toStringArray(q?.expectedKeywords),
-        missingConcepts: toStringArray(q?.missingConcepts),
-        negativeSignals: toStringArray(q?.negativeSignals),
+        missingConcepts: toStringArray(q?.missingConcepts).length ? toStringArray(q?.missingConcepts) : toStringArray(q?.missing_concepts),
+        negativeSignals: toStringArray(q?.negativeSignals).length ? toStringArray(q?.negativeSignals) : toStringArray(q?.negative_signals),
         deliveryMetrics:
           q?.deliveryMetrics && typeof q.deliveryMetrics === "object"
             ? {
@@ -171,11 +180,6 @@ const normalizeLegacyAssessment = (assessment: any, transcript: any[], mainQuest
                     ? q.deliveryMetrics.confidence
                     : "none",
                 speechSeconds: Number(q.deliveryMetrics.speechSeconds || 0),
-                pauseCount: Number(q.deliveryMetrics.pauseCount || 0),
-                longPauseCount: Number(q.deliveryMetrics.longPauseCount || 0),
-                avgVolume: Number(q.deliveryMetrics.avgVolume || 0),
-                pitchVariance:
-                  q.deliveryMetrics.pitchVariance !== undefined ? Number(q.deliveryMetrics.pitchVariance) : undefined,
               }
             : undefined,
       }))
@@ -188,7 +192,23 @@ const normalizeLegacyAssessment = (assessment: any, transcript: any[], mainQuest
     strengths,
     improvements,
     explanation,
+    summary_explanation: typeof assessment?.summary_explanation === "string" ? assessment.summary_explanation : undefined,
     questions,
+    deliveryInsights:
+      assessment?.delivery_insights && typeof assessment.delivery_insights === "object"
+        ? {
+            avg_words: Number(assessment.delivery_insights.avg_words || 0),
+            avg_response_time: Number(assessment.delivery_insights.avg_response_time || 0),
+            total_speech_duration: Number(assessment.delivery_insights.total_speech_duration || 0),
+            confidence_score: Number(assessment.delivery_insights.confidence_score || 0),
+            confidence:
+              assessment.delivery_insights.confidence === "High" ||
+              assessment.delivery_insights.confidence === "Medium" ||
+              assessment.delivery_insights.confidence === "Low"
+                ? assessment.delivery_insights.confidence
+                : undefined,
+          }
+        : undefined,
   };
 };
 
@@ -276,35 +296,49 @@ export default function ResultsPage({
         const missing = q.missingConcepts.length > 0 ? q.missingConcepts.join(", ") : "None";
         return [
           `Q${idx + 1}: ${q.question}`,
-          `Score: ${q.score.toFixed(1)}/10`,
+          `Score: ${Math.round(q.score)}/10`,
           `Feedback: ${q.feedback}`,
+          `Strength Signals: ${q.strengthSignals.length > 0 ? q.strengthSignals.join(", ") : "None"}`,
           `Relevant Keywords: ${relevant}`,
           `Irrelevant Keywords: ${irrelevant}`,
           `Missing Concepts: ${missing}`,
+          `Negative Signals: ${q.negativeSignals.length > 0 ? q.negativeSignals.join(", ") : "None"}`,
+          ...(q.deliveryMetrics
+            ? [
+                `Delivery Confidence: ${q.deliveryMetrics.confidence}`,
+                `Speech Time: ${q.deliveryMetrics.speechSeconds.toFixed(1)}s`,
+              ]
+            : []),
         ].join("\n");
       })
       .join("\n\n");
 
     const text = [
-      `Interview Summary`,
-      `Session ID: ${params.sessionId}`,
-      `Candidate: ${session?.candidate?.name || "Candidate"}`,
+      `Interview Results`,
+      `Candidate Name: ${session?.candidate?.name || "Candidate"}`,
       `Overall Score: ${result.overallScore.toFixed(1)}/10`,
       `Recommendation: ${recommendationLabel}`,
       ``,
-      `Why this score:`,
-      result.explanation,
+      `Why this score?`,
+      result.summary_explanation || result.explanation || "Evaluation based on communication, teaching clarity, and engagement.",
       ``,
-      `Strengths:`,
+      `Strengths`,
       ...(result.strengths.length ? result.strengths.map((s) => `- ${s}`) : ["- None captured"]),
       ``,
-      `Areas to Improve:`,
+      `Areas to Improve`,
       ...(result.improvements.length ? result.improvements.map((s) => `- ${s}`) : ["- None captured"]),
       ``,
-      `Per-question Analysis:`,
-      questionSummary || "No per-question analysis available.",
+      `Per-question Evaluation`,
+      questionSummary || "Per-question evaluation is not available for this session.",
       ``,
-      `Transcript:`,
+      `Delivery Insights`,
+      `- Avg Words: ${result.deliveryInsights?.avg_words?.toFixed?.(1) ?? "0.0"}`,
+      `- Avg Response Time: ${result.deliveryInsights?.avg_response_time?.toFixed?.(1) ?? "0.0"} sec`,
+      `- Total Speech Duration: ${result.deliveryInsights?.total_speech_duration?.toFixed?.(1) ?? "0.0"} sec`,
+      `- Confidence: ${result.deliveryInsights?.confidence ?? "N/A"}`,
+      `- Confidence Score: ${result.deliveryInsights?.confidence_score?.toFixed?.(1) ?? "0.0"}/10`,
+      ``,
+      `Interview Transcript`,
       transcriptLines.join("\n") || "Transcript not available.",
     ].join("\n");
 
@@ -356,12 +390,6 @@ export default function ResultsPage({
                     </div>
                     <div className="w-48 bg-muted rounded-full h-2 mt-3 overflow-hidden">
                       <div className={`h-full ${overallColor.bar}`} style={{ width: `${result.overallScore * 10}%` }} />
-                    </div>
-                    <div className="w-48 h-2 bg-gray-200 rounded-full mt-2">
-                      <div
-                        className="h-2 bg-purple-500 rounded-full transition-all duration-500"
-                        style={{ width: `${result.overallScore * 10}%` }}
-                      />
                     </div>
                   </div>
 
@@ -526,7 +554,9 @@ export default function ResultsPage({
               <CardTitle className="text-lg">Why this score?</CardTitle>
             </CardHeader>
             <CardContent>
-              <p className="text-foreground whitespace-pre-line">{result.explanation}</p>
+              <p className="text-foreground whitespace-pre-line">
+                {result.summary_explanation || result.explanation || "Evaluation based on communication, teaching clarity, and engagement."}
+              </p>
             </CardContent>
           </Card>
 
@@ -638,13 +668,26 @@ export default function ResultsPage({
                           style={{ width: `${item.score * 10}%` }}
                         />
                       </div>
-                      <p className="text-sm text-purple-700 font-bold mt-1">{item.score.toFixed(1)}/10</p>
+                      <p className="text-sm text-purple-700 font-bold mt-1">{Math.round(item.score)}/10</p>
                       <p className="mt-2 text-sm text-muted-foreground">
                         <span className="font-medium">Answer:</span> {item.answer}
                       </p>
                       <p className="mt-2 text-sm text-foreground">
                         <span className="font-medium">Feedback:</span> {item.feedback}
                       </p>
+                      {item.strengthSignals.length > 0 && (
+                        <div className="mt-4 rounded-xl p-4 shadow-sm bg-emerald-50 border border-emerald-200 hover:shadow-md transition">
+                          <p className="text-xs uppercase tracking-wide font-semibold text-emerald-700 mb-2">Strength Signals</p>
+                          <ul className="space-y-1">
+                            {item.strengthSignals.map((signal, signalIdx) => (
+                              <li key={signalIdx} className="text-sm text-emerald-800 flex items-start gap-2">
+                                <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0 text-emerald-600" />
+                                <span>{signal}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                       <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div className="rounded-xl p-4 shadow-sm bg-green-50 border border-green-200 hover:shadow-md transition">
                           <p className="text-xs uppercase tracking-wide font-semibold text-green-600 mb-2 flex items-center gap-1">
@@ -719,8 +762,6 @@ export default function ResultsPage({
                           <div className="grid sm:grid-cols-2 gap-2 text-sm text-blue-700">
                             <p><span className="text-blue-600">Confidence:</span> <span className="font-medium capitalize">{item.deliveryMetrics.confidence}</span></p>
                             <p><span className="text-blue-600">Speech Time:</span> <span className="font-medium">{item.deliveryMetrics.speechSeconds.toFixed(1)}s</span></p>
-                            <p><span className="text-blue-600">Pauses:</span> <span className="font-medium">{item.deliveryMetrics.pauseCount}</span></p>
-                            <p><span className="text-blue-600">Long Pauses:</span> <span className="font-medium">{item.deliveryMetrics.longPauseCount}</span></p>
                           </div>
                         </div>
                       )}

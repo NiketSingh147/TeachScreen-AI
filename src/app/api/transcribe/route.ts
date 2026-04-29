@@ -1,5 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 
+const cleanEnglishTranscript = (input: string): string => {
+  const normalized = input
+    .replace(/[^\x00-\x7F]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const tokens = normalized
+    .split(" ")
+    .filter((t) => /[A-Za-z]/.test(t))
+    .filter((t) => !/^[-_]+$/.test(t));
+  const sentence = tokens.join(" ").replace(/\s+([,.!?])/g, "$1").trim();
+  if (!sentence) return "";
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+};
+
 export async function POST(request: NextRequest) {
   try {
     const formData = await request.formData();
@@ -14,6 +28,7 @@ export async function POST(request: NextRequest) {
     groqFormData.append("file", audioFile);
     groqFormData.append("model", "whisper-large-v3");
     groqFormData.append("response_format", "json");
+    groqFormData.append("language", "en");
 
     const response = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
       method: "POST",
@@ -30,7 +45,8 @@ export async function POST(request: NextRequest) {
     }
 
     const result = await response.json();
-    return NextResponse.json({ text: result.text });
+    const cleanedText = cleanEnglishTranscript(String(result.text || ""));
+    return NextResponse.json({ text: cleanedText });
   } catch (error) {
     console.error("Transcription error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
