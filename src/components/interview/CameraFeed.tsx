@@ -11,6 +11,7 @@ interface CameraFeedProps {
 
 export function CameraFeed({ isActive, onStreamReady }: CameraFeedProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
 
@@ -29,6 +30,7 @@ export function CameraFeed({ isActive, onStreamReady }: CameraFeedProps) {
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "user", width: 640, height: 480 },
       });
+      streamRef.current = mediaStream;
       setStream(mediaStream);
       setHasPermission(true);
       if (videoRef.current) {
@@ -42,9 +44,14 @@ export function CameraFeed({ isActive, onStreamReady }: CameraFeedProps) {
   };
 
   const stopCamera = () => {
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
+    const activeStream = streamRef.current || stream;
+    if (activeStream) {
+      activeStream.getTracks().forEach((track) => track.stop());
+    }
+    streamRef.current = null;
+    setStream(null);
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
   };
 

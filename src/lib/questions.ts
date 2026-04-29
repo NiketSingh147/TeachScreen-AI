@@ -13,6 +13,11 @@ export const ICEBREAKER = "Tell me a little about yourself and why you're intere
 export const WRAPUP_QUESTION = "Last question — what do you think makes a great math tutor for young kids?";
 
 export function getRandomQuestions(count: number = 4): string[] {
-  const shuffled = [...CORE_QUESTIONS].sort(() => Math.random() - 0.5);
-  return shuffled.slice(0, count);
+  const safeCount = Math.max(1, Math.min(count, CORE_QUESTIONS.length));
+  const shuffled = [...CORE_QUESTIONS];
+  for (let i = shuffled.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled.slice(0, safeCount);
 }

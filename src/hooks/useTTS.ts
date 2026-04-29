@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 
 interface UseTTSReturn {
   isSpeaking: boolean;
@@ -10,6 +10,8 @@ interface UseTTSReturn {
 
 export function useTTS(): UseTTSReturn {
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
 
   const speakWithBrowser = useCallback((text: string): Promise<void> => {
     return new Promise((resolve) => {
@@ -55,15 +57,25 @@ export function useTTS(): UseTTSReturn {
       const audioBlob = await res.blob();
       const audioUrl = URL.createObjectURL(audioBlob);
       const audio = new Audio(audioUrl);
+      activeAudioRef.current = audio;
+      activeAudioUrlRef.current = audioUrl;
 
       await new Promise<void>((resolve) => {
         audio.onended = () => {
-          URL.revokeObjectURL(audioUrl);
+          if (activeAudioUrlRef.current) {
+            URL.revokeObjectURL(activeAudioUrlRef.current);
+            activeAudioUrlRef.current = null;
+          }
+          activeAudioRef.current = null;
           setIsSpeaking(false);
           resolve();
         };
         audio.onerror = () => {
-          URL.revokeObjectURL(audioUrl);
+          if (activeAudioUrlRef.current) {
+            URL.revokeObjectURL(activeAudioUrlRef.current);
+            activeAudioUrlRef.current = null;
+          }
+          activeAudioRef.current = null;
           speakWithBrowser(text).then(resolve);
         };
         audio.play().catch(() => speakWithBrowser(text).then(resolve));
@@ -75,6 +87,15 @@ export function useTTS(): UseTTSReturn {
   }, [speakWithBrowser]);
 
   const stop = useCallback(() => {
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current.currentTime = 0;
+      activeAudioRef.current = null;
+    }
+    if (activeAudioUrlRef.current) {
+      URL.revokeObjectURL(activeAudioUrlRef.current);
+      activeAudioUrlRef.current = null;
+    }
     window.speechSynthesis.cancel();
     setIsSpeaking(false);
   }, []);

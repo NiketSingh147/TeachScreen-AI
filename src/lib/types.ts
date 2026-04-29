@@ -11,6 +11,21 @@ export interface TranscriptEntry {
   role: "ai" | "candidate";
   content: string;
   timestamp: string;
+  audio_features?: AudioTurnFeatures;
+}
+
+export interface AudioTurnFeatures {
+  avg_volume_rms: number;
+  volume_variance: number;
+  pitch_mean_hz?: number;
+  pitch_variance?: number;
+  pitch_clarity_mean?: number;
+  voiced_ratio: number;
+  pause_count: number;
+  long_pause_count: number;
+  speaking_duration_ms: number;
+  feature_confidence: "low" | "medium" | "high";
+  device_warnings?: string[];
 }
 
 export interface Session {
@@ -37,8 +52,11 @@ export interface Assessment {
   id: string;
   session_id: string;
   overall_score: number;
+  overallScore?: number;
   recommendation: "ADVANCE" | "HOLD" | "REJECT";
+  recommendation_v2?: "good" | "average" | "needs improvement";
   summary: string;
+  explanation?: string;
   dimensions: {
     clarity: DimensionScore;
     warmth: DimensionScore;
@@ -49,6 +67,15 @@ export interface Assessment {
   };
   strengths: string[];
   concerns: string[];
+  improvements?: string[];
+  questions?: {
+    question: string;
+    answer: string;
+    score: number;
+    feedback: string;
+    detectedKeywords: string[];
+    missingConcepts: string[];
+  }[];
   standout_moment: string;
   red_flags: string[];
   created_at: string;

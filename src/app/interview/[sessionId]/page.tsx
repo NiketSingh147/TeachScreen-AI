@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Card } from "@/components/ui/card";
-import { MicVisualizer } from "@/components/interview/MicVisualizer";
 import { AIWaveform } from "@/components/interview/AIWaveform";
 import { TranscriptPanel } from "@/components/interview/TranscriptPanel";
 import { CameraFeed } from "@/components/interview/CameraFeed";
@@ -15,7 +14,7 @@ import { useTTS } from "@/hooks/useTTS";
 import { formatDuration } from "@/lib/utils";
 import { ICEBREAKER, WRAPUP_QUESTION } from "@/lib/questions";
 import type { TranscriptEntry, InterviewStage } from "@/lib/types";
-import { Mic, MicOff, Loader2, Sparkles, Video, VideoOff } from "lucide-react";
+import { Mic, MicOff, Loader2, Sparkles, LogOut } from "lucide-react";
 
 type Status = "idle" | "listening" | "processing" | "speaking";
 
@@ -37,10 +36,13 @@ export default function InterviewPage({
   const [micPermission, setMicPermission] = useState<boolean | null>(null);
   const [cameraEnabled, setCameraEnabled] = useState(true);
   const [showTip, setShowTip] = useState(true);
+  const [showQuitModal, setShowQuitModal] = useState(false);
+  const [isExiting, setIsExiting] = useState(false);
 
   const { isRecording, audioStream, startRecording, stopRecording, error: micError } = useAudioRecorder();
   const { isSpeaking, speak, stop: stopSpeaking } = useTTS();
   const timerRef = useRef<NodeJS.Timeout>();
+  const showUserWaveform = isRecording;
 
   // Interview tips
   const tips = [
@@ -140,8 +142,8 @@ export default function InterviewPage({
     addToTranscript("ai", text);
     setCurrentQuestion(text);
     await speak(text);
-    setStatus("listening");
-    await startRecording();
+    const started = await startRecording();
+    setStatus(started ? "listening" : "idle");
   }, [speak, startRecording, addToTranscript]);
 
   const processResponse = useCallback(async (audioBlob: Blob) => {
@@ -262,14 +264,22 @@ export default function InterviewPage({
     });
 
     // Trigger assessment
-    await fetch("/api/assess", {
+    const assessRes = await fetch("/api/assess", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sessionId: params.sessionId,
         transcript,
+        questionsAsked: session?.questions_asked || [],
       }),
     });
+    if (assessRes.ok && typeof window !== "undefined") {
+      const assessmentPayload = await assessRes.json();
+      window.sessionStorage.setItem(`assessment:${params.sessionId}`, JSON.stringify(assessmentPayload));
+    } else if (!assessRes.ok) {
+      const errorText = await assessRes.text();
+      console.error("Assessment request failed:", errorText);
+    }
 
     setTimeout(() => {
       router.push(`/results/${params.sessionId}`);
@@ -290,13 +300,19 @@ export default function InterviewPage({
   }, [session, params.sessionId, speakAndRecord]);
 
   const handleDoneSpeaking = useCallback(async () => {
-    if (isRecording) {
-      const blob = await stopRecording();
-      if (blob) {
-        await processResponse(blob);
-      }
+    if (!isRecording) {
+      const started = await startRecording();
+      setStatus(started ? "listening" : "idle");
+      return;
     }
-  }, [isRecording, stopRecording, processResponse]);
+
+    const blob = await stopRecording();
+    if (blob) {
+      await processResponse(blob);
+      return;
+    }
+    setStatus("listening");
+  }, [isRecording, processResponse, startRecording, stopRecording]);
 
   const getProgress = () => {
     const stages = { welcome: 0, icebreaker: 20, core: 30, wrapup: 90, complete: 100 };
@@ -307,6 +323,62 @@ export default function InterviewPage({
     }
     return base;
   };
+
+  const handleReturnToHomepage = useCallback(() => {
+    setShowQuitModal(false);
+    stopSpeaking();
+    void stopRecording?.();
+    audioStream?.getTracks().forEach((track) => track.stop());
+    router.push("/");
+  }, [audioStream, router, stopRecording, stopSpeaking]);
+
+  const handleSkipToResults = useCallback(async () => {
+    if (isExiting) return;
+    setIsExiting(true);
+    setShowQuitModal(false);
+
+    stopSpeaking();
+    const recordedBlob = isRecording ? await stopRecording() : null;
+    if (recordedBlob) {
+      // Intentionally ignored: preserves current flow behavior while stopping safely.
+    }
+    audioStream?.getTracks().forEach((track) => track.stop());
+
+    try {
+      await fetch(`/api/sessions/${params.sessionId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript,
+          status: "completed",
+          completed_at: new Date().toISOString(),
+          duration_seconds: elapsedTime,
+        }),
+      });
+
+      const assessRes = await fetch("/api/assess", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: params.sessionId,
+          transcript,
+          questionsAsked: session?.questions_asked || [],
+        }),
+      });
+      if (assessRes.ok && typeof window !== "undefined") {
+        const assessmentPayload = await assessRes.json();
+        window.sessionStorage.setItem(`assessment:${params.sessionId}`, JSON.stringify(assessmentPayload));
+      } else if (!assessRes.ok) {
+        const errorText = await assessRes.text();
+        console.error("Assessment request failed:", errorText);
+      }
+    } catch (error) {
+      console.error("Skip to results error:", error);
+    } finally {
+      setIsExiting(false);
+      router.push(`/results/${params.sessionId}`);
+    }
+  }, [audioStream, elapsedTime, isExiting, isRecording, params.sessionId, router, session, stopRecording, stopSpeaking, transcript]);
 
   if (loading) {
     return (
@@ -342,7 +414,7 @@ export default function InterviewPage({
   }
 
   return (
-    <main className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-blue-50">
+    <main className="min-h-screen bg-gradient-to-br from-white via-purple-50 to-slate-100">
       {/* Progress Bar */}
       <div className="bg-white/80 backdrop-blur-sm border-b sticky top-0 z-10">
         <div className="max-w-6xl mx-auto px-4 py-3">
@@ -352,7 +424,7 @@ export default function InterviewPage({
                 {stage === "welcome" && "Ready to begin"}
                 {stage === "icebreaker" && "Getting to know you"}
                 {stage === "core" && `Question ${questionIndex + 1} of ${session?.questions_asked?.length || 4}`}
-                {stage === "wrapup" && "Final thoughts"}
+                {stage === "wrapup" && "Final Question"}
                 {stage === "complete" && "Interview Complete"}
               </span>
               {stage !== "welcome" && stage !== "complete" && (
@@ -365,10 +437,11 @@ export default function InterviewPage({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setCameraEnabled(!cameraEnabled)}
-                className="text-gray-500"
+                onClick={() => setShowQuitModal(true)}
+                className="bg-white border border-gray-200 hover:bg-purple-50 hover:text-purple-700 hover:border-purple-300 px-4 py-2 rounded-lg text-gray-700 transition-colors"
               >
-                {cameraEnabled ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
+                <LogOut className="h-4 w-4 mr-1" />
+                Quit
               </Button>
             </div>
           </div>
@@ -387,14 +460,14 @@ export default function InterviewPage({
             
             {/* Tips Card */}
             {showTip && stage === "welcome" && (
-              <Card className="p-4 bg-gradient-to-br from-amber-50 to-orange-50 border-amber-200 animate-fade-in-up stagger-2">
+              <Card className="p-4 bg-purple-50 border-purple-200 animate-fade-in-up stagger-2">
                 <div className="flex items-start gap-3">
-                  <div className="p-2 bg-amber-100 rounded-lg">
-                    <Sparkles className="h-4 w-4 text-amber-600" />
+                  <div className="p-2 bg-purple-100 rounded-lg">
+                    <Sparkles className="h-4 w-4 text-purple-600" />
                   </div>
                   <div>
-                    <p className="text-sm font-medium text-amber-800 mb-1">Quick Tip</p>
-                    <p className="text-sm text-amber-700">{tips[currentTip]}</p>
+                    <p className="text-sm font-medium text-purple-700 mb-1">Quick Tip</p>
+                    <p className="text-sm text-purple-700">{tips[currentTip]}</p>
                   </div>
                 </div>
               </Card>
@@ -402,13 +475,13 @@ export default function InterviewPage({
           </div>
 
           {/* Center: Interview Area */}
-          <div className="lg:col-span-2 space-y-6">
+          <div className="lg:col-span-2 space-y-4">
             {/* AI and Candidate Visualizers */}
             <div className="grid md:grid-cols-2 gap-6">
               {/* AI Side */}
               <Card className={`p-6 transition-all duration-300 ${
                 status === "speaking" 
-                  ? "ring-2 ring-primary/50 bg-gradient-to-br from-primary/5 to-blue-50" 
+                  ? "ring-2 ring-purple-400/50 bg-purple-50" 
                   : "bg-white"
               }`}>
                 <div className="flex flex-col items-center">
@@ -428,16 +501,26 @@ export default function InterviewPage({
               {/* Candidate Side */}
               <Card className={`p-6 transition-all duration-300 ${
                 status === "listening" 
-                  ? "ring-2 ring-green-500/50 bg-gradient-to-br from-green-50 to-emerald-50" 
+                  ? "ring-2 ring-purple-400/50 bg-purple-50" 
                   : status === "processing"
-                  ? "ring-2 ring-blue-500/50 bg-gradient-to-br from-blue-50 to-indigo-50"
+                  ? "ring-2 ring-purple-400/50 bg-purple-100"
                   : "bg-white"
               }`}>
                 <div className="flex flex-col items-center">
                   <div className="relative">
-                    <MicVisualizer isRecording={isRecording} audioStream={audioStream} />
+                    {showUserWaveform ? (
+                      <AIWaveform
+                        isSpeaking={showUserWaveform}
+                        containerClassName="bg-green-50 ring-2 ring-green-300/70"
+                        barClassName="!bg-green-500"
+                      />
+                    ) : (
+                      <div className="w-20 h-20 rounded-full bg-gray-100 border border-gray-200 flex items-center justify-center">
+                        <Mic className="h-7 w-7 text-gray-400" />
+                      </div>
+                    )}
                     {status === "listening" && (
-                      <div className="absolute -inset-4 rounded-full animate-ripple bg-green-500/10" />
+                      <div className="absolute -inset-4 rounded-full animate-ripple bg-purple-500/10" />
                     )}
                   </div>
                   <p className="mt-4 text-sm font-medium text-gray-700">You</p>
@@ -488,7 +571,7 @@ export default function InterviewPage({
                 <Button 
                   size="lg" 
                   onClick={startInterview}
-                  className="gradient-accent text-white px-8 py-6 text-lg rounded-xl shadow-lg hover:shadow-xl transition-all animate-glow"
+                  className="bg-purple-600 hover:bg-purple-700 text-white px-8 py-6 text-lg rounded-xl shadow-md transition-all"
                 >
                   <Mic className="mr-2 h-5 w-5" />
                   Begin Interview
@@ -496,31 +579,71 @@ export default function InterviewPage({
               ) : status === "listening" ? (
                 <Button 
                   size="lg" 
-                  onClick={handleDoneSpeaking}
-                  className="px-8 py-6 rounded-xl shadow-md hover:shadow-lg transition-all"
+                  onClick={async () => {
+                    await handleDoneSpeaking();
+                  }}
+                  className="bg-purple-600 hover:bg-purple-700 text-white px-8 py-6 rounded-xl shadow-md transition-all"
                 >
                   Done Speaking
                 </Button>
               ) : null}
             </div>
-
-            {/* Current Question Display */}
-            {currentQuestion && stage !== "welcome" && (
-              <Card className="p-4 bg-gradient-to-r from-primary/5 to-blue-50 border-primary/20 animate-fade-in-up">
-                <p className="text-sm text-gray-500 mb-1">Current Question</p>
-                <p className="text-gray-800 font-medium">{currentQuestion}</p>
-              </Card>
-            )}
-
-            {/* Transcript */}
-            <TranscriptPanel transcript={transcript} />
-
-            {micError && (
-              <p className="text-center text-red-600 text-sm">{micError}</p>
-            )}
           </div>
         </div>
+
+        <div className="mt-6 space-y-4 w-full">
+          {currentQuestion && stage !== "welcome" && (
+            <div className="bg-[rgb(126_103_200/52%)] rounded-xl p-5 shadow-md animate-fade-in-up">
+              <p className="text-black text-xl font-[1000] mb-2">Current Question:</p>
+              <p className="text-black text-lg font-[500] leading-relaxed">{currentQuestion}</p>
+            </div>
+          )}
+
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4">
+            <TranscriptPanel
+              transcript={transcript}
+              className="h-[350px] rounded-none border-0 bg-transparent shadow-none p-0"
+            />
+          </div>
+
+          {micError && (
+            <p className="text-center text-red-600 text-sm">{micError}</p>
+          )}
+        </div>
       </div>
+
+      {showQuitModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setShowQuitModal(false)} />
+          <div className="relative w-full max-w-md bg-white rounded-xl shadow-lg p-6">
+            <h3 className="text-lg font-semibold text-gray-900 mb-4">Exit Interview?</h3>
+            <div className="space-y-3">
+              <Button
+                onClick={handleReturnToHomepage}
+                className="w-full bg-red-500 hover:bg-red-600 text-white"
+                disabled={isExiting}
+              >
+                Return to Homepage
+              </Button>
+              <Button
+                onClick={handleSkipToResults}
+                className="w-full bg-purple-600 hover:bg-purple-700 text-white"
+                disabled={isExiting}
+              >
+                Skip to Results
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setShowQuitModal(false)}
+                className="w-full border border-gray-300"
+                disabled={isExiting}
+              >
+                Resume Interview
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
